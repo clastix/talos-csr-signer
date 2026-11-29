@@ -7,6 +7,7 @@ package server
 import (
 	"context"
 	"crypto/rand"
+	"crypto/subtle"
 	"crypto/x509"
 	"encoding/pem"
 	"fmt"
@@ -49,20 +50,15 @@ func (s *Server) Certificate(ctx context.Context, req *pb.CertificateRequest) (*
 	tokenHeader := md.Get("token")
 	if len(tokenHeader) == 0 {
 		log.Printf("ERROR: No token in metadata")
-		log.Printf("Available metadata keys: %v", md)
+		log.Printf("Available metadata keys: %v", metadataKeys(md))
 
 		return nil, status.Error(codes.Unauthenticated, "missing token")
 	}
 
 	log.Printf("Token found in metadata")
 
-	token := tokenHeader[0]
-	log.Printf("Token prefix: %s...", token[:min(8, len(token))])
-
-	if token != s.ValidToken {
+	if subtle.ConstantTimeCompare([]byte(tokenHeader[0]), []byte(s.ValidToken)) != 1 {
 		log.Printf("ERROR: Invalid token received")
-		log.Printf("  Received: %s...", token[:min(8, len(token))])
-		log.Printf("  Expected: %s...", s.ValidToken[:min(8, len(s.ValidToken))])
 
 		return nil, status.Error(codes.Unauthenticated, "invalid token")
 	}
@@ -157,4 +153,13 @@ func generateSerialNumber() (*big.Int, error) {
 	serialNumberLimit := new(big.Int).Lsh(big.NewInt(1), 128)
 
 	return rand.Int(rand.Reader, serialNumberLimit) //nolint:wrapcheck
+}
+
+func metadataKeys(md metadata.MD) []string {
+	keys := make([]string, 0, len(md))
+	for k := range md {
+		keys = append(keys, k)
+	}
+
+	return keys
 }
