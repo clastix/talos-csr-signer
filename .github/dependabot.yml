@@ -1,16 +1,58 @@
+# Keeps the Go modules and the workflow actions current.
+#
+# Not covered here, on purpose or because Dependabot can't:
+# - The Go toolchain: the `go` line in go.mod. Dependabot doesn't move it; bump
+#   it by hand to the latest patch.
 version: 2
+
 updates:
   - package-ecosystem: gomod
     directory: /
     schedule:
-      interval: daily
+      interval: monthly # security updates don't wait for this
+      time: "06:00"
+      timezone: Europe/Rome
     rebase-strategy: disabled
+    cooldown:
+      default-days: 7 # let a release settle; security updates skip this
+    open-pull-requests-limit: 5
     commit-message:
       prefix: "feat(deps)"
+    groups:
+      # Security updates: every fix Dependabot opens for an alert, in one pull
+      # request instead of one per package. Opened as alerts come in, not held
+      # by the schedule or the cooldown.
+      security:
+        applies-to: security-updates
+        patterns:
+          - "*"
+      go-modules:
+        patterns:
+          - "*"
+    ignore:
+      # Majors are a project, not a bot merge.
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
+
   - package-ecosystem: github-actions
     directory: /
     schedule:
-      interval: daily
+      interval: monthly # security updates don't wait for this
+      time: "06:00"
+      timezone: Europe/Rome
     rebase-strategy: disabled
+    cooldown:
+      default-days: 7
     commit-message:
       prefix: "chore(ci)"
+    groups:
+      # Security updates: every fix Dependabot opens for an alert, in one pull
+      # request instead of one per package. Opened as alerts come in, not held
+      # by the schedule or the cooldown.
+      security:
+        applies-to: security-updates
+        patterns:
+          - "*"
+      actions:
+        patterns:
+          - "*"
