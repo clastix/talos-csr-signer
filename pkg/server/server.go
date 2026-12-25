@@ -8,6 +8,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/pem"
 	"fmt"
 	"log"
@@ -21,86 +22,43 @@ import (
 	pb "github.com/clastix/talos-csr-signer/pkg/proto"
 )
 
+// CertificateValidity is how long a signed certificate lasts. Talos requests a new
+// certificate long before this, so it bounds how long a certificate signed in error
+// stays valid while leaving a signer outage of days without effect on the nodes.
+const CertificateValidity = 30 * 24 * time.Hour
+
 // Server is the struct satisfying the SecurityServiceServer interface.
 type Server struct {
 	pb.UnimplementedSecurityServiceServer
 	CACert       []byte
 	CAPrivateKey interface{}
-	ValidToken   string
+	// Guard checks the token of each request; without one, every request is refused.
+	Guard *Guard
 }
 
 // Certificate implements the SecurityService.Certificate RPC.
 //
 //nolint:wrapcheck
 func (s *Server) Certificate(ctx context.Context, req *pb.CertificateRequest) (*pb.CertificateResponse, error) {
-	log.Printf("=== New Certificate Request Received ===")
-
-	// Extract and validate token from metadata
-	md, ok := metadata.FromIncomingContext(ctx)
-	if !ok {
-		log.Printf("ERROR: No metadata in request")
-
-		return nil, status.Error(codes.Unauthenticated, "missing metadata")
+	md, _ := metadata.FromIncomingContext(ctx)
+	if !s.Guard.Allows(md) {
+		return nil, s.Guard.Refuse(ctx, codes.Unauthenticated, "invalid token")
 	}
-
-	log.Printf("Metadata extracted successfully")
-
-	// Talos sends token directly in metadata "token" field, not as authorization header
-	tokenHeader := md.Get("token")
-	if len(tokenHeader) == 0 {
-		log.Printf("ERROR: No token in metadata")
-		log.Printf("Available metadata keys: %v", md)
-
-		return nil, status.Error(codes.Unauthenticated, "missing token")
-	}
-
-	log.Printf("Token found in metadata")
-
-	token := tokenHeader[0]
-	log.Printf("Token prefix: %s...", token[:min(8, len(token))])
-
-	if token != s.ValidToken {
-		log.Printf("ERROR: Invalid token received")
-		log.Printf("  Received: %s...", token[:min(8, len(token))])
-		log.Printf("  Expected: %s...", s.ValidToken[:min(8, len(s.ValidToken))])
-
-		return nil, status.Error(codes.Unauthenticated, "invalid token")
-	}
-
-	log.Printf("Token validated successfully")
-
-	// Parse the CSR
-	log.Printf("Parsing CSR (length: %d bytes)", len(req.GetCsr()))
 
 	block, _ := pem.Decode(req.GetCsr())
 	if block == nil {
-		log.Printf("ERROR: Failed to decode PEM CSR")
-
-		return nil, status.Error(codes.InvalidArgument, "failed to decode PEM CSR")
+		return nil, s.Guard.Refuse(ctx, codes.InvalidArgument, "failed to decode PEM CSR")
 	}
-
-	log.Printf("CSR PEM decoded successfully")
 
 	csr, err := x509.ParseCertificateRequest(block.Bytes)
 	if err != nil {
-		log.Printf("ERROR: Failed to parse CSR: %v", err)
-
-		return nil, status.Error(codes.InvalidArgument, fmt.Sprintf("failed to parse CSR: %v", err))
+		return nil, s.Guard.Refuse(ctx, codes.InvalidArgument, fmt.Sprintf("failed to parse CSR: %v", err))
 	}
-
-	log.Printf("CSR parsed successfully")
 
 	// Verify CSR signature
 	if err := csr.CheckSignature(); err != nil {
-		log.Printf("ERROR: Invalid CSR signature: %v", err)
-
-		return nil, status.Error(codes.InvalidArgument, fmt.Sprintf("invalid CSR signature: %v", err))
+		return nil, s.Guard.Refuse(ctx, codes.InvalidArgument, fmt.Sprintf("invalid CSR signature: %v", err))
 	}
-
-	log.Printf("CSR signature verified")
-
-	log.Printf("CSR Details: Subject=%s, DNSNames=%v, IPAddresses=%v",
-		csr.Subject.CommonName, csr.DNSNames, csr.IPAddresses)
 
 	// Parse CA certificate
 	caBlock, _ := pem.Decode(s.CACert)
@@ -119,11 +77,15 @@ func (s *Server) Certificate(ctx context.Context, req *pb.CertificateRequest) (*
 		return nil, status.Error(codes.Internal, fmt.Sprintf("failed to generate serial: %v", err))
 	}
 
+	// The subject is the requested common name only. An Organization in the CSR, such as
+	// a Talos role (os:admin), is never signed: the certificate serves the Talos API and
+	// must not be usable to claim a role.
+	now := time.Now()
 	template := &x509.Certificate{
 		SerialNumber:          serialNumber,
-		Subject:               csr.Subject,
-		NotBefore:             time.Now(),
-		NotAfter:              time.Now().Add(365 * 24 * time.Hour), // 1 year validity
+		Subject:               pkix.Name{CommonName: csr.Subject.CommonName},
+		NotBefore:             now,
+		NotAfter:              now.Add(CertificateValidity),
 		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
 		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 		BasicConstraintsValid: true,
@@ -143,9 +105,8 @@ func (s *Server) Certificate(ctx context.Context, req *pb.CertificateRequest) (*
 		Bytes: certDER,
 	})
 
-	log.Printf("✓ Certificate signed successfully for: %s (valid until: %s)",
-		csr.Subject.CommonName, template.NotAfter.Format(time.RFC3339))
-	log.Printf("=== Certificate Request Completed Successfully ===")
+	log.Printf("signed a certificate for %q (DNS names %q, IP addresses %v), valid until %s",
+		csr.Subject.CommonName, csr.DNSNames, csr.IPAddresses, template.NotAfter.UTC().Format(time.RFC3339))
 
 	return &pb.CertificateResponse{
 		Ca:  s.CACert,

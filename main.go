@@ -6,12 +6,12 @@ package main
 
 import (
 	"context"
+	"crypto"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/pem"
 	"fmt"
 	"log"
-	"net"
 	"os"
 	"os/signal"
 	"syscall"
@@ -23,7 +23,6 @@ import (
 	"google.golang.org/grpc/credentials"
 
 	pkgerrors "github.com/clastix/talos-csr-signer/pkg/errors"
-	pb "github.com/clastix/talos-csr-signer/pkg/proto"
 	"github.com/clastix/talos-csr-signer/pkg/server"
 )
 
@@ -60,7 +59,7 @@ func main() {
 
 			return nil
 		},
-		RunE: func(*cobra.Command, []string) error {
+		RunE: func(cmd *cobra.Command, _ []string) error {
 			// Load CA certificate
 			caCertPEM, caCertErr := os.ReadFile(viper.GetString(cliCACertificatePath))
 			if caCertErr != nil {
@@ -97,31 +96,48 @@ func main() {
 				return errors.Wrap(pkgerrors.ErrParseCertificate, privateKeyErr.Error())
 			}
 
-			cert, crtErr := tls.LoadX509KeyPair(viper.GetString(cliTLSCertificatePath), viper.GetString(cliTLSPrivateKeyPath))
+			caBlock, _ := pem.Decode(caCertPEM)
+			if caBlock == nil {
+				return pkgerrors.ErrPemDecoding
+			}
+
+			caCert, caParseErr := x509.ParseCertificate(caBlock.Bytes)
+			if caParseErr != nil {
+				return errors.Wrap(pkgerrors.ErrParseCertificate, "CA certificate: "+caParseErr.Error())
+			}
+
+			caSigner, isSigner := caPrivateKey.(crypto.Signer)
+			if !isSigner {
+				return errors.Wrap(pkgerrors.ErrParseCertificate, fmt.Sprintf("the CA private key %T cannot sign", caPrivateKey))
+			}
+			// Serve the certificate with the trustd extended key usage, which Talos 1.15+ workers require
+			keypair, crtErr := server.LoadKeypair(viper.GetString(cliTLSCertificatePath), viper.GetString(cliTLSPrivateKeyPath),
+				server.WithTrustdExtKeyUsage(caCert, caSigner))
 			if crtErr != nil {
 				return errors.Wrap(pkgerrors.ErrLoadingCertificate, crtErr.Error())
 			}
+			// Read the serving keypair again as it is renewed
+			go keypair.Run(cmd.Context(), server.ReloadInterval)
 			// Create TLS credentials
 			tlsConfig := &tls.Config{ //nolint:gosec
-				Certificates: []tls.Certificate{cert},
-				ClientAuth:   tls.NoClientCert, // Don't require client certificates
+				GetCertificate: keypair.GetCertificate,
+				ClientAuth:     tls.NoClientCert, // Don't require client certificates
 			}
 			creds := credentials.NewTLS(tlsConfig)
 			// Create gRPC Server with TLS
 			srv := &server.Server{
 				CACert:       caCertPEM,
 				CAPrivateKey: caPrivateKey,
-				ValidToken:   viper.GetString(cliTalosToken),
+				Guard:        server.NewGuard(viper.GetString(cliTalosToken)),
 			}
 
 			port := viper.GetInt(cliPortName)
-			lis, err := net.Listen("tcp", fmt.Sprintf(":%d", port))
+			lis, err := server.Listen(fmt.Sprintf(":%d", port))
 			if err != nil {
 				return errors.Wrap(pkgerrors.ErrServerListen, fmt.Sprintf("%d: %s", port, err.Error()))
 			}
 
-			grpcServer := grpc.NewServer(grpc.Creds(creds))
-			pb.RegisterSecurityServiceServer(grpcServer, srv)
+			grpcServer := server.NewGRPCServer(creds, srv)
 
 			log.Printf("Talos CSR Signer listening on port %d with TLS enabled", port)
 
