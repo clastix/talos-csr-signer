@@ -9,12 +9,50 @@ with keepalived, kube-vip, and external load balancers.
 
 ## Prerequisites
 
-- Kubernetes control plane installed with kubeadm
+- Kubernetes control plane installed with kubeadm, with a CNI plugin
+- [cert-manager](https://cert-manager.io/docs/installation/)
 - Control plane VIP via keepalived, kube-vip, or external LB
 - kubectl with cluster admin access
-- talosctl CLI
-- yq CLI
+- talosctl CLI, same version as the workers
+- kubeadm CLI, to create the join token
+- yq CLI ([mikefarah/yq](https://github.com/mikefarah/yq) v4)
 - Talos worker nodes (bare metal, VMs, or cloud instances)
+
+Tested with Talos v1.15.0 and Kubernetes v1.36.1.
+
+> Talos 1.15 workers set up with this guide need Talos CSR Signer v0.1.0 or later. With v0.0.1 they join
+> Kubernetes, but their Talos API (`apid`) never starts.
+
+### New Clusters
+
+If the cluster only has control plane nodes so far, install the CNI first, for example flannel with `10.244.0.0/16` as the pod network:
+
+```bash
+kubectl apply -f https://github.com/flannel-io/flannel/releases/latest/download/kube-flannel.yml
+kubectl rollout status daemonset/kube-flannel-ds -n kube-flannel --timeout=120s
+```
+
+Then let cert-manager run on the control plane nodes, as there is no other node yet:
+
+```bash
+cat > cert-manager-values.yaml <<EOF
+crds:
+  enabled: true
+tolerations: &controlPlane
+  - key: node-role.kubernetes.io/control-plane
+    operator: Exists
+    effect: NoSchedule
+webhook:
+  tolerations: *controlPlane
+cainjector:
+  tolerations: *controlPlane
+startupapicheck:
+  tolerations: *controlPlane
+EOF
+
+helm upgrade --install cert-manager cert-manager --repo https://charts.jetstack.io \
+  --namespace cert-manager --create-namespace --values cert-manager-values.yaml --wait
+```
 
 ## Step 1: Configure Environment
 
@@ -30,8 +68,8 @@ Example configuration:
 export CLUSTER_NAME="my-cluster"
 export NAMESPACE="default"
 export CONTROL_PLANE_IP="10.10.10.250"
-export KUBERNETES_VERSION="v1.33.0"
-export TALOS_VERSION="v1.8.3"
+export KUBERNETES_VERSION="v1.36.1"
+export TALOS_VERSION="v1.15.0"
 export WORKER_IPS="192.168.11.102 192.168.11.103"
 
 # Registry for CSR Signer image
@@ -41,7 +79,10 @@ export CSR_SIGNER_IMAGE_TAG="latest"
 
 ## Step 2: Generate Talos Secrets
 
+The files created in this guide hold private keys and tokens. `umask 077` makes the ones created in this shell readable only by you:
+
 ```bash
+umask 077
 talosctl gen secrets -o secrets.yaml --force
 ```
 
@@ -178,7 +219,7 @@ spec:
 EOF
 
 kubectl apply -f talos-csr-signer-daemonset.yaml
-kubectl wait --for=condition=ready pod -l app=talos-csr-signer -n ${NAMESPACE} --timeout=120s
+kubectl rollout status daemonset/talos-csr-signer -n ${NAMESPACE} --timeout=120s
 kubectl logs -l app=talos-csr-signer -n ${NAMESPACE} --tail=20
 ```
 
@@ -198,61 +239,64 @@ talosctl --talosconfig=talosconfig config endpoint $WORKER_IPS
 
 ## Step 7: Create Worker Configuration
 
-Extract Kubernetes credentials and create worker configuration:
+Add the cluster's public CA and a join token to a copy of the Talos secrets, and let `talosctl` generate the worker configuration:
 
 ```bash
-K8S_CA=$(kubectl get configmap -n kube-public cluster-info -o jsonpath='{.data.kubeconfig}' | grep certificate-authority-data | awk '{print $2}')
-K8S_BOOTSTRAP_TOKEN=$(kubeadm token create)
+export K8S_CA=$(kubectl get configmap -n kube-public cluster-info -o jsonpath='{.data.kubeconfig}' | grep certificate-authority-data | awk '{print $2}')
+export K8S_BOOTSTRAP_TOKEN=$(kubeadm token create)
 
-# Re-extract credentials from secrets.yaml (keep base64 encoded for worker.yaml)
-TALOS_CA_CRT=$(yq -r '.certs.os.crt' secrets.yaml)
-TALOS_TOKEN=$(yq -r '.trustdinfo.token' secrets.yaml)
-TALOS_CLUSTER_ID=$(yq -r '.cluster.id' secrets.yaml)
-TALOS_CLUSTER_SECRET=$(yq -r '.cluster.secret' secrets.yaml)
+(umask 077; yq '.certs.k8s.crt = strenv(K8S_CA) | .secrets.bootstraptoken = strenv(K8S_BOOTSTRAP_TOKEN)' \
+  secrets.yaml > worker-secrets.yaml)
 
-cat > worker.yaml <<EOF
-version: v1alpha1
-persist: true
-machine:
-  type: worker
-  token: ${TALOS_TOKEN}
-  ca:
-    crt: ${TALOS_CA_CRT}
-    key: ""
-  kubelet:
-    image: ghcr.io/siderolabs/kubelet:${KUBERNETES_VERSION}
-    extraArgs:
-      rotate-certificates: "true"
-  install:
-    disk: /dev/sda
-    image: factory.talos.dev/metal-installer/376567988ad370138ad8b2698212367b8edcb69b5fd68c80be1f2ec7d603b4ba:${TALOS_VERSION}
-  features:
-    rbac: true
-    kubePrism:
-      enabled: false
-cluster:
-  id: ${TALOS_CLUSTER_ID}
-  secret: ${TALOS_CLUSTER_SECRET}
-  controlPlane:
-    endpoint: https://${CONTROL_PLANE_IP}:6443
-  clusterName: ${CLUSTER_NAME}
-  network:
-    dnsDomain: cluster.local
-    podSubnets:
-      - 10.244.0.0/16
-    serviceSubnets:
-      - 10.96.0.0/12
-  token: ${K8S_BOOTSTRAP_TOKEN}
-  ca:
-    crt: ${K8S_CA}
-    key: ""
-  discovery:
-    enabled: true
-    registries:
-      kubernetes:
-        disabled: true
-      service:
-        disabled: true
+cat > no-kubeprism.yaml <<EOF
+apiVersion: v1alpha1
+kind: KubePrismConfig
+\$patch: delete
+EOF
+
+talosctl gen config $CLUSTER_NAME https://$CONTROL_PLANE_IP:6443 \
+  --with-secrets worker-secrets.yaml \
+  --config-patch-worker @no-kubeprism.yaml \
+  --talos-version $TALOS_VERSION \
+  --kubernetes-version ${KUBERNETES_VERSION#v} \
+  --with-cluster-discovery=false \
+  --install-disk /dev/sda \
+  --output-types worker \
+  --output worker.yaml \
+  --force
+
+rm worker-secrets.yaml
+```
+
+`worker.yaml` holds no CA private key. From Talos 1.15 it sets `trustdCheckExtKeyUsage`, so the worker only accepts a signer certificate made for that purpose. `--install-image` selects another [Image Factory](https://factory.talos.dev) image, for example one with system extensions.
+
+The patch turns KubePrism off: with it, the kubelet connects to the API server through `127.0.0.1`, which is not in the certificate kubeadm generates, and the worker never registers.
+
+Talos workers also watch the API server's EndpointSlices. Talos control planes allow it, a kubeadm one needs this role, otherwise the workers keep logging `endpointslices.discovery.k8s.io "kubernetes" is forbidden`:
+
+```bash
+kubectl apply -f - <<EOF
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: system:talos-nodes
+rules:
+  - apiGroups: ["discovery.k8s.io"]
+    resources: ["endpointslices"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: system:talos-nodes
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: system:talos-nodes
+subjects:
+  - apiGroup: rbac.authorization.k8s.io
+    kind: Group
+    name: system:nodes
 EOF
 ```
 
@@ -274,14 +318,7 @@ Verify workers are joining:
 kubectl get nodes -o wide
 ```
 
-## Step 9: Deploy CNI
-
-```bash
-kubectl apply -f https://github.com/flannel-io/flannel/releases/latest/download/kube-flannel.yml
-kubectl wait --for=condition=ready pod -l app=flannel -n kube-flannel --timeout=120s
-```
-
-## Step 10: Verify Cluster
+## Step 9: Verify Cluster
 
 Check Kubernetes nodes:
 
@@ -302,7 +339,7 @@ Verify Talos worker nodes:
 FIRST_WORKER=$(echo $WORKER_IPS | awk '{print $1}')
 
 talosctl --talosconfig=talosconfig -e $FIRST_WORKER -n $FIRST_WORKER version
-talosctl --talosconfig=talosconfig -e $FIRST_WORKER -n $FIRST_WORKER get members
+talosctl --talosconfig=talosconfig -e $FIRST_WORKER -n $FIRST_WORKER service apid
 talosctl --talosconfig=talosconfig -e $FIRST_WORKER -n $FIRST_WORKER service kubelet status
 talosctl --talosconfig=talosconfig -e $FIRST_WORKER -n $FIRST_WORKER dmesg | grep -i talos
 ```
@@ -349,19 +386,21 @@ Check:
 
 ### Worker apid Not Starting
 
+The worker is `Ready` in Kubernetes, but `talosctl` gets `connection refused` on port 50000. Remote `talosctl` commands need `apid`, so check the signer and the worker's console instead:
+
 ```bash
-talosctl --talosconfig=talosconfig -e <worker-ip> -n <worker-ip> logs apid
+kubectl logs -l app=talos-csr-signer -n ${NAMESPACE}
 ```
 
 Common causes:
 
-- Discovery disabled: Verify `discovery.enabled: true` in worker.yaml
-- Token mismatch: Verify `machine.token` matches secret
-- Wrong Kubernetes token: Verify `cluster.token` is Kubernetes bootstrap token
+- CSR Signer not running or not reachable: the worker retries, and recovers without a reboot
+- CSR Signer older than v0.1.0 with Talos 1.15 workers: its certificate lacks the extended key usage they check
+- Token mismatch: `yq -r 'select(.machine) | .machine.token' worker.yaml` must match the token in the secret
 
 ### Workers Show NotReady
 
-Install CNI (Step 9) or verify existing CNI:
+Verify the CNI:
 
 ```bash
 kubectl get pods -n kube-flannel
