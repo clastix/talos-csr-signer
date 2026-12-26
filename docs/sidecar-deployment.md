@@ -10,9 +10,15 @@ CSR Signer runs as a sidecar container in Kamaji TenantControlPlane, sharing the
 
 - Kubernetes cluster with Kamaji installed
 - kubectl with cluster admin access
-- talosctl CLI
-- yq CLI
+- talosctl CLI, same version as the workers
+- kubeadm CLI, to create the join token
+- yq CLI ([mikefarah/yq](https://github.com/mikefarah/yq) v4)
 - Talos worker nodes (bare metal, VMs, or cloud instances)
+
+Tested with Talos v1.15.0 and Kubernetes v1.36.3.
+
+> Talos 1.15 workers set up with this guide need Talos CSR Signer v0.1.0 or later. With v0.0.1 they join
+> Kubernetes, but their Talos API (`apid`) never starts. See [Troubleshooting](#talos-api-not-starting).
 
 ## Step 1: Configure Environment
 
@@ -28,8 +34,8 @@ Example configuration:
 export CLUSTER_NAME="my-cluster"
 export NAMESPACE="default"
 export CONTROL_PLANE_IP="10.10.10.100"
-export KUBERNETES_VERSION="v1.33.0"
-export TALOS_VERSION="v1.8.3"
+export KUBERNETES_VERSION="v1.36.3"
+export TALOS_VERSION="v1.15.0"
 export WORKER_IPS="10.10.10.201 10.10.10.202 10.10.10.203"
 
 # Registry for CSR Signer image
@@ -52,8 +58,6 @@ TALOS_CA_CRT=$(yq -r '.certs.os.crt' secrets.yaml | base64 -d)
 # Talos uses "BEGIN ED25519 PRIVATE KEY" but cert-manager requires "BEGIN PRIVATE KEY" (RFC 7468)
 TALOS_CA_KEY=$(yq -r '.certs.os.key' secrets.yaml | base64 -d | sed 's/ED25519 //g')
 TALOS_TOKEN=$(yq -r '.trustdinfo.token' secrets.yaml)
-TALOS_CLUSTER_ID=$(yq -r '.cluster.id' secrets.yaml)
-TALOS_CLUSTER_SECRET=$(yq -r '.cluster.secret' secrets.yaml)
 
 kubectl create secret generic ${CLUSTER_NAME}-talos-ca -n $NAMESPACE \
   --from-literal=tls.crt="$TALOS_CA_CRT" \
@@ -182,7 +186,7 @@ spec:
     konnectivity: {}
 EOF
 
-kubectl wait --for=condition=Available deployment -l kamaji.clastix.io/name=$CLUSTER_NAME -n $NAMESPACE --timeout=60s
+kubectl wait tcp/$CLUSTER_NAME -n $NAMESPACE --for=jsonpath='{.status.kubernetesResources.version.status}'=Ready --timeout=120s
 kubectl logs -n $NAMESPACE -l kamaji.clastix.io/name=$CLUSTER_NAME -c talos-csr-signer --tail=20
 ```
 
@@ -202,66 +206,61 @@ talosctl --talosconfig=talosconfig config endpoint $WORKER_IPS
 
 ## Step 7: Create Worker Configuration
 
-Extract Kubernetes credentials and create worker configuration:
+Get the tenant cluster's kubeconfig:
 
 ```bash
 kubectl get secret ${CLUSTER_NAME}-admin-kubeconfig -n $NAMESPACE \
   -o jsonpath='{.data.admin\.conf}' | base64 -d > ${NAMESPACE}-${CLUSTER_NAME}.kubeconfig
+```
 
-K8S_CA=$(kubectl --kubeconfig=${NAMESPACE}-${CLUSTER_NAME}.kubeconfig config view --raw \
+Add the tenant's public CA and a join token to a copy of the Talos secrets, and let `talosctl` generate the worker configuration:
+
+```bash
+export K8S_CA=$(kubectl --kubeconfig=${NAMESPACE}-${CLUSTER_NAME}.kubeconfig config view --raw \
   -o jsonpath='{.clusters[0].cluster.certificate-authority-data}')
+export K8S_BOOTSTRAP_TOKEN=$(kubeadm --kubeconfig=${NAMESPACE}-${CLUSTER_NAME}.kubeconfig token create)
 
-K8S_BOOTSTRAP_TOKEN=$(kubeadm --kubeconfig=${NAMESPACE}-${CLUSTER_NAME}.kubeconfig token create)
+yq '.certs.k8s.crt = strenv(K8S_CA) | .secrets.bootstraptoken = strenv(K8S_BOOTSTRAP_TOKEN)' \
+  secrets.yaml > worker-secrets.yaml
 
-# Re-extract credentials from secrets.yaml (keep base64 encoded for worker.yaml)
-TALOS_CA_CRT=$(yq -r '.certs.os.crt' secrets.yaml)
-TALOS_TOKEN=$(yq -r '.trustdinfo.token' secrets.yaml)
-TALOS_CLUSTER_ID=$(yq -r '.cluster.id' secrets.yaml)
-TALOS_CLUSTER_SECRET=$(yq -r '.cluster.secret' secrets.yaml)
+talosctl gen config $CLUSTER_NAME https://$CONTROL_PLANE_IP:6443 \
+  --with-secrets worker-secrets.yaml \
+  --talos-version $TALOS_VERSION \
+  --kubernetes-version ${KUBERNETES_VERSION#v} \
+  --with-cluster-discovery=false \
+  --install-disk /dev/sda \
+  --output-types worker \
+  --output worker.yaml \
+  --force
+```
 
-cat > worker.yaml <<EOF
-version: v1alpha1
-persist: true
-machine:
-  type: worker
-  token: ${TALOS_TOKEN}
-  ca:
-    crt: ${TALOS_CA_CRT}
-    key: ""
-  kubelet:
-    image: ghcr.io/siderolabs/kubelet:${KUBERNETES_VERSION}
-    extraArgs:
-      rotate-certificates: "true"
-  install:
-    disk: /dev/sda
-    image: ghcr.io/siderolabs/installer:${TALOS_VERSION}
-  features:
-    rbac: true
-    kubePrism:
-      enabled: false
-cluster:
-  id: ${TALOS_CLUSTER_ID}
-  secret: ${TALOS_CLUSTER_SECRET}
-  controlPlane:
-    endpoint: https://${CONTROL_PLANE_IP}:6443
-  clusterName: ${CLUSTER_NAME}
-  network:
-    dnsDomain: cluster.local
-    podSubnets:
-      - 10.244.0.0/16
-    serviceSubnets:
-      - 10.96.0.0/12
-  token: ${K8S_BOOTSTRAP_TOKEN}
-  ca:
-    crt: ${K8S_CA}
-    key: ""
-  discovery:
-    enabled: true
-    registries:
-      kubernetes:
-        disabled: true
-      service:
-        disabled: true
+`worker.yaml` holds no CA private key. From Talos 1.15 it sets `trustdCheckExtKeyUsage`, so the worker only accepts a signer certificate made for that purpose. `--install-image` selects another [Image Factory](https://factory.talos.dev) image, for example one with system extensions.
+
+Talos workers also watch the API server's EndpointSlices. Talos control planes allow it, a Kamaji one needs this role, otherwise the workers keep logging `endpointslices.discovery.k8s.io "kubernetes" is forbidden`:
+
+```bash
+kubectl --kubeconfig=${NAMESPACE}-${CLUSTER_NAME}.kubeconfig apply -f - <<EOF
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: system:talos-nodes
+rules:
+  - apiGroups: ["discovery.k8s.io"]
+    resources: ["endpointslices"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: system:talos-nodes
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: system:talos-nodes
+subjects:
+  - apiGroup: rbac.authorization.k8s.io
+    kind: Group
+    name: system:nodes
 EOF
 ```
 
@@ -289,8 +288,8 @@ kubectl --kubeconfig=${NAMESPACE}-${CLUSTER_NAME}.kubeconfig get nodes -o wide
 kubectl --kubeconfig=${NAMESPACE}-${CLUSTER_NAME}.kubeconfig apply -f \
   https://github.com/flannel-io/flannel/releases/latest/download/kube-flannel.yml
 
-kubectl --kubeconfig=${NAMESPACE}-${CLUSTER_NAME}.kubeconfig wait --for=condition=ready pod \
-  -l app=flannel -n kube-flannel --timeout=120s
+kubectl --kubeconfig=${NAMESPACE}-${CLUSTER_NAME}.kubeconfig rollout status \
+  daemonset/kube-flannel-ds -n kube-flannel --timeout=120s
 ```
 
 ## Step 10: Verify Cluster
@@ -314,7 +313,7 @@ Verify Talos worker nodes:
 FIRST_WORKER=$(echo $WORKER_IPS | awk '{print $1}')
 
 talosctl --talosconfig=talosconfig -e $FIRST_WORKER -n $FIRST_WORKER version
-talosctl --talosconfig=talosconfig -e $FIRST_WORKER -n $FIRST_WORKER get members
+talosctl --talosconfig=talosconfig -e $FIRST_WORKER -n $FIRST_WORKER service apid
 talosctl --talosconfig=talosconfig -e $FIRST_WORKER -n $FIRST_WORKER service kubelet status
 talosctl --talosconfig=talosconfig -e $FIRST_WORKER -n $FIRST_WORKER dmesg | grep -i talos
 ```
@@ -342,8 +341,13 @@ kubectl logs -n $NAMESPACE -l kamaji.clastix.io/name=$CLUSTER_NAME -c talos-csr-
 
 Common causes:
 - Token mismatch: Verify token in secret matches worker.yaml
-- Discovery disabled: Check `cluster.discovery.enabled: true` in worker.yaml
 - Port 50001 not accessible: Verify service has port 50001 exposed
+
+### Talos API Not Starting
+
+The worker is `Ready` in Kubernetes, but `talosctl` gets `connection refused` on port 50000.
+
+With Talos 1.15 this happens when the CSR Signer is older than v0.1.0: its certificate lacks the extended key usage the worker checks. Update the signer image; the worker recovers without a reboot.
 
 ### CSR Signer Not Starting
 
@@ -360,7 +364,7 @@ Common causes:
 
 ```bash
 kubectl get secret ${CLUSTER_NAME}-talos-ca -n $NAMESPACE -o jsonpath='{.data.token}' | base64 -d
-yq -r '.machine.token' worker.yaml
+yq -r 'select(.machine) | .machine.token' worker.yaml
 ```
 
 Tokens must match exactly.
