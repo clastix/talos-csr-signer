@@ -45,7 +45,10 @@ export CSR_SIGNER_IMAGE_TAG="latest"
 
 ## Step 2: Generate Talos Secrets
 
+The files created in this guide hold private keys and tokens. `umask 077` makes the ones created in this shell readable only by you:
+
 ```bash
+umask 077
 talosctl gen secrets -o secrets.yaml --force
 ```
 
