@@ -223,8 +223,8 @@ export K8S_CA=$(kubectl --kubeconfig=${NAMESPACE}-${CLUSTER_NAME}.kubeconfig con
   -o jsonpath='{.clusters[0].cluster.certificate-authority-data}')
 export K8S_BOOTSTRAP_TOKEN=$(kubeadm --kubeconfig=${NAMESPACE}-${CLUSTER_NAME}.kubeconfig token create)
 
-yq '.certs.k8s.crt = strenv(K8S_CA) | .secrets.bootstraptoken = strenv(K8S_BOOTSTRAP_TOKEN)' \
-  secrets.yaml > worker-secrets.yaml
+(umask 077; yq '.certs.k8s.crt = strenv(K8S_CA) | .secrets.bootstraptoken = strenv(K8S_BOOTSTRAP_TOKEN)' \
+  secrets.yaml > worker-secrets.yaml)
 
 talosctl gen config $CLUSTER_NAME https://$CONTROL_PLANE_IP:6443 \
   --with-secrets worker-secrets.yaml \
@@ -235,6 +235,8 @@ talosctl gen config $CLUSTER_NAME https://$CONTROL_PLANE_IP:6443 \
   --output-types worker \
   --output worker.yaml \
   --force
+
+rm worker-secrets.yaml
 ```
 
 `worker.yaml` holds no CA private key. From Talos 1.15 it sets `trustdCheckExtKeyUsage`, so the worker only accepts a signer certificate made for that purpose. `--install-image` selects another [Image Factory](https://factory.talos.dev) image, for example one with system extensions.
