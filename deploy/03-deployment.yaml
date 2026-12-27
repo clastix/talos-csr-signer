@@ -2,7 +2,7 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: talos-csr-signer
-  namespace: default
+  namespace: $NAMESPACE
   labels:
     app: talos-csr-signer
 spec:
@@ -27,7 +27,7 @@ spec:
         - name: TALOS_TOKEN
           valueFrom:
             secretKeyRef:
-              name: talos-machine-ca
+              name: ${CLUSTER_NAME}-talos-ca
               key: token
         volumeMounts:
         - name: ca-certs
@@ -64,16 +64,16 @@ spec:
       volumes:
       - name: ca-certs
         secret:
-          secretName: talos-machine-ca  # 00-secret.yaml
+          secretName: ${CLUSTER_NAME}-talos-ca  # 00-secret.yaml
           items:
-          - key: ca.crt
-            path: ca.crt
-          - key: ca.key
-            path: ca.key
+          - key: tls.crt
+            path: tls.crt
+          - key: tls.key
+            path: tls.key
           defaultMode: 0400
       - name: tls-cert
         secret:
-          secretName: talos-tls-cert  # 01-certificate.yaml
+          secretName: ${CLUSTER_NAME}-talos-tls-cert  # 02-certificate.yaml
           items:
           - key: tls.crt
             path: tls.crt
