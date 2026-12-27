@@ -32,7 +32,7 @@ import (
 // The token the signer is started with, and another one. Letters only, so that a run
 // of either found in the logs cannot come from a timestamp or an address.
 const (
-	validToken = "kqzvwx.jhgfdsplmnbvcxzq"
+	validToken = "kqzvwx.jhgfdsplmnbvcxzq" //nolint:gosec // not a credential
 	wrongToken = "mnbvcx.qwertyuiopasdfgh"
 )
 
@@ -213,7 +213,7 @@ func (f *fixture) tlsDial(timeout time.Duration) (*tls.Conn, error) {
 }
 
 // client returns a gRPC client of the signer that trusts the CA, as Talos nodes do.
-func (f *fixture) client(t *testing.T) pb.SecurityServiceClient {
+func (f *fixture) client(t *testing.T) pb.SecurityServiceClient { //nolint:ireturn
 	t.Helper()
 
 	creds := credentials.NewTLS(&tls.Config{RootCAs: f.roots, MinVersion: tls.VersionTLS12})
