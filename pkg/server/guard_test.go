@@ -35,6 +35,7 @@ func TestTokenCheckTimeDoesNotDependOnTheMatch(t *testing.T) { //nolint:parallel
 
 	measure := func(md metadata.MD) time.Duration {
 		began := time.Now()
+
 		for range calls {
 			g.Allows(md)
 		}
