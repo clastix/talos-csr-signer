@@ -4,7 +4,7 @@ go 1.26.0
 
 require (
 	github.com/pkg/errors v0.9.1
-	github.com/spf13/cobra v1.10.1
+	github.com/spf13/cobra v1.10.2
 	github.com/spf13/viper v1.21.0
 	golang.org/x/net v0.65.0
 	google.golang.org/grpc v1.86.0
